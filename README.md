@@ -1,10 +1,30 @@
-# NBA pictures
+# NBA pictures and video clips
 
 Player headshots live in `headshots/<player_id>.png` (1040 × 760). Team logos live in `logos/<team_id>.svg`. Both use NBA IDs.
 
-## Fetch a missing image
+Run these commands from a checkout with Python 3.9 or newer. No packages or API key are required.
 
-From a checkout of this repo, run any of these commands with Python 3.9 or newer. No packages or API key are required.
+## Find and download a play
+
+Copy the 10-digit game ID from an [NBA game page](https://www.nba.com/game/0022600400/play-by-play). Keep the leading zeros. List all plays marked for video or search by team code, player surname, or play description.
+
+```sh
+python clips.py 0022600400
+python clips.py 0022600400 --search "alley oop"
+```
+
+The first column is the event number. For example, event 7 in this game is a Davis alley-oop dunk. Download it or print its NBA video URL.
+
+```sh
+python clips.py 0022600400 7
+python clips.py 0022600400 7 --url
+```
+
+Downloads stay in `clips/<game_id>/<event_number>.mp4`, which Git ignores. Add `--refresh` to replace an existing file after a successful download. The `--url` option skips downloading and checking the MP4.
+
+The script uses the NBA Stats `playbyplayv3` and `videoeventsasset` feeds. Some plays, especially older ones, have a video flag but no public clip. If the NBA returns no usable video or the known placeholder, the download exits with an error. Check the game's play-by-play page for other viewing options.
+
+## Fetch a missing image
 
 ```sh
 python fetch.py player 201939

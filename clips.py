@@ -1,9 +1,7 @@
 """List NBA plays or fetch a single public MP4 by game and event ID."""
 
 import argparse
-import gzip
 import hashlib
-import json
 import re
 import sys
 from datetime import date
@@ -14,33 +12,17 @@ from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 from uuid import UUID
 
+from stats import HEADERS, query
 
 CLIPS = Path(__file__).resolve().parent / "clips"
-HEADERS = {
-    "User-Agent": "Mozilla/5.0 (compatible; nbapics/1.0)",
-    "Referer": "https://www.nba.com/",
-    "Accept-Language": "en-US,en;q=0.5",
-    "Cache-Control": "no-cache",
-    "Pragma": "no-cache",
-    "Sec-Fetch-Dest": "empty",
-}
+VIDEO_CDN = "https://videos.nba.com/nba/pbp/media"
 # The NBA sometimes serves this same unavailable-video MP4 with HTTP 200.
 PLACEHOLDER = "afcfdc3190903e3fc13c56c054fa40c39d1775af4a53d40ce040d6a25ea3ad3e"
 PLACEHOLDER_UUID = "4549dfbf-fde2-4dcc-8065-afade5ada267"
 
 
-def stats(endpoint):
-    headers = {**HEADERS, "Accept": "application/json, text/plain, */*", "Accept-Encoding": "gzip"}
-    request = Request(f"https://stats.nba.com/stats/{endpoint}", headers=headers)
-    with urlopen(request, timeout=20) as response:
-        data = response.read()
-        if response.headers.get("Content-Encoding") == "gzip":
-            data = gzip.decompress(data)
-    return json.loads(data)
-
-
 def list_plays(game, search):
-    pbp = stats(f"playbyplayv3?EndPeriod=0&GameID={game}&StartPeriod=0")["game"]
+    pbp = query("playbyplayv3", {"EndPeriod": 0, "GameID": game, "StartPeriod": 0}, raw=True)["game"]
     if pbp["gameId"] != game:
         raise ValueError("NBA returned a different game")
     found = False
@@ -55,27 +37,42 @@ def list_plays(game, search):
         print("No matching plays marked for video.", file=sys.stderr)
 
 
-def clip_url(game, event):
-    result = stats(f"videoeventsasset?GameEventID={event}&GameID={game}")["resultSets"]
-    for play, video in zip(result["playlist"], result["Meta"]["videoUrls"]):
+def clip_urls(game, event):
+    params = {"GameEventID": event, "GameID": game}
+    result = query("videoeventsasset", params, raw=True)["resultSets"]
+    urls = []
+    for play, video in zip(result["playlist"] or [], result["Meta"]["videoUrls"] or []):
         if play["gi"] != game or str(play["ei"]) != event:
             continue
         for key in ("lurl", "murl", "surl"):
             url = video.get(key) or ""
             parsed = urlsplit(url)
+            if parsed.scheme == "http" and parsed.hostname == "videos.nba.com":
+                url = parsed._replace(scheme="https").geturl()
+                parsed = urlsplit(url)
             if (parsed.scheme == "https" and (parsed.hostname or "").endswith(".nba.com")
+                    and PLACEHOLDER_UUID not in parsed.path
                     and parsed.path.lower().endswith(".mp4")):
-                return url
+                urls.append(url)
 
         # Recent events carry NBA_<uuid>_Jitp_Reach_HD instead of a direct URL.
         match = re.match(r"NBA_([0-9a-fA-F-]{36})_", video.get("mediaId") or "")
         uid = match[1] if match else video.get("uuid")
         if not uid or uid == PLACEHOLDER_UUID:
             continue
-        day = date(int(play["y"]), int(play["m"]), int(play["d"]))
-        return (f"https://videos.nba.com/nba/pbp/media/{day:%Y/%m/%d}/"
-                f"{game}/{event}/{UUID(uid)}_1280x720.mp4")
-    raise ValueError("No public clip available for that event")
+        try:
+            day = date(int(play["y"]), int(play["m"]), int(play["d"]))
+            urls.append(f"{VIDEO_CDN}/{day:%Y/%m/%d}/{game}/{event}/{UUID(uid)}_1280x720.mp4")
+        except (KeyError, ValueError, TypeError):
+            continue  # A direct link can still work if the metadata is incomplete.
+    if not urls:
+        raise ValueError("No public clip available for that event")
+    return list(dict.fromkeys(urls))
+
+
+def clip_url(game, event):
+    """Return the first available candidate without downloading it."""
+    return clip_urls(game, event)[0]
 
 
 def save_clip(url, path):
@@ -112,12 +109,19 @@ def fetch(args):
     if path.is_file() and not args.refresh and not args.url:
         print(f"Already present: {path}")
         return
-    url = clip_url(game, event)
+    urls = clip_urls(game, event)
     if args.url:
-        print(url)
+        print(urls[0])
         return
-    save_clip(url, path)
-    print(f"Saved: {path}")
+    for url in urls:
+        try:
+            save_clip(url, path)
+            print(f"Saved: {path}")
+            return
+        except (OSError, HTTPException, ValueError) as exc:
+            if url == urls[-1]:
+                raise
+            print(f"{exc}. Trying the next NBA clip URL.", file=sys.stderr)
 
 
 def main():
